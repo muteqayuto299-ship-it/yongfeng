@@ -1,0 +1,44 @@
+name: ZS actual contract daily backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: First trading date (inclusive, YYYY-MM-DD)
+        required: true
+        default: '2026-01-01'
+      end_date:
+        description: Last trading date (inclusive). Defaults to yesterday UTC.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zs-contract-daily-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install databento==0.91.0 psycopg2-binary
+      - name: Backfill ZS actual contract daily bars
+        env:
+          DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY || secrets.DATABENTO || secrets.DATAMENTO || secrets.DATAMENTO_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          set -euo pipefail
+          args=(--roots ZS --start "$START_DATE" --write)
+          if [[ -n "$END_DATE" ]]; then
+            args+=(--end "$END_DATE")
+          fi
+          python scripts/backfill_cbot_contract_daily.py "${args[@]}"
