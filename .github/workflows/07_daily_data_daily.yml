@@ -1,67 +1,33 @@
-# daily_data 外盘日线日更 v2：东财为主源、Yahoo 仅补缺口、拦截未收盘交易日
-# cron 用 UTC：21:30 UTC = 美中时间 15:30（CBOT 谷物 13:20 CT 收盘之后）
-# = 北京时间次日 05:30
-name: 07-daily_data外盘日线(东财COBOT5)
+name: 07-CBOT actual contract daily update
+
 on:
   schedule:
-    - cron: '30 21 * * *'
-  workflow_dispatch:   # 允许在 Actions 页面手动触发
+    - cron: '17 11 * * 1-5'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+concurrency:
+  group: zs-contract-daily-backfill
+  cancel-in-progress: false
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install psycopg2-binary curl_cffi yfinance
-
-      - name: Run daily_data incremental update
+      - run: pip install databento==0.91.0 psycopg2-binary
+      - name: Update latest completed session
         env:
+          DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY || secrets.DATAMENTO }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          LOOKBACK_DAYS: '20'
+          CBOT_DAILY_ROOTS: ${{ vars.CBOT_DAILY_ROOTS || 'ZS ZL ZM ZC ZW' }}
         run: |
-          export DATABASE_URL="$(printf '%s' "$DATABASE_URL" | tr -d '\r\n')"
-          python "外盘期货日线数据库/src/update_daily_data.py"
-
-      - name: Verify
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: |
-          export DATABASE_URL="$(printf '%s' "$DATABASE_URL" | tr -d '\r\n')"
-          python - <<'PY'
-          import os, psycopg2
-          from datetime import datetime, timedelta
-          from zoneinfo import ZoneInfo
-          url = os.environ["DATABASE_URL"]
-          lim = (datetime.now(ZoneInfo("America/Chicago")) - timedelta(hours=13, minutes=20)).date()
-          with psycopg2.connect(url, connect_timeout=20) as c, c.cursor() as cur:
-              cur.execute("""select count(*), count(distinct contract_code), max(trade_date),
-                                    count(*) filter (where close is null)
-                             from public.daily_data""")
-              total, ncode, dmax, null_close = cur.fetchone()
-              cur.execute("""select count(*) from (
-                               select contract_code, trade_date, vol,
-                                      lag(vol) over (partition by contract_code order by trade_date) pv
-                                 from public.daily_data) t
-                              where pv is not null and vol = pv""")
-              ndup = cur.fetchone()[0]
-          print(f"daily_data: total={total} contracts={ncode} max_date={dmax} "
-                f"null_close={null_close} dup_vol={ndup} last_final={lim}")
-          assert ncode == 5 and null_close == 0, "验收失败：品种数/空收盘价"
-          assert dmax <= lim, f"写入未收盘交易日 {dmax} > {lim}"
-          assert ndup == 0, f"相邻交易日成交量重复 {ndup} 处（疑似源串味）"
-          PY
+          set -euo pipefail
+          read -r -a roots <<< "$CBOT_DAILY_ROOTS"
+          python scripts/backfill_cbot_contract_daily.py --latest --roots "${roots[@]}" --write

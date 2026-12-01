@@ -2,11 +2,12 @@
 
 import argparse
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import islice
 import os
 import re
+from zoneinfo import ZoneInfo
 
 
 DATASET = "GLBX.MDP3"
@@ -94,16 +95,19 @@ def build_rows(bars, mappings, roots):
     return sorted(rows.values(), key=lambda row: (row[1], row[2], row[4]))
 
 
-def fetch_open_interest(client, parents, roots, start, end, publication_end):
+def fetch_open_interest(client, parents, roots, start, end, publication_end, publication_start=None):
     import pandas as pd
     from databento import BentoClientError, StatType
 
     available = client.metadata.get_dataset_range(DATASET)
     statistics_end = available.get("schema", {}).get("statistics", {}).get("end", available["end"])
-    query_end = min(pd.Timestamp(publication_end, tz="UTC"), pd.Timestamp(statistics_end))
+    query_end = min(pd.to_datetime(publication_end, utc=True), pd.to_datetime(statistics_end, utc=True))
+    query_start = pd.to_datetime(publication_start or start, utc=True)
+    if query_end <= query_start:
+        return [], None
     query = dict(
         dataset=DATASET, symbols=parents, stype_in="parent", schema="statistics",
-        start=start.isoformat(),
+        start=query_start,
     )
     try:
         result = client.timeseries.get_range(**query, end=query_end)
@@ -112,7 +116,7 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end):
         if not permitted:
             raise
         cutoff = pd.Timestamp(permitted[1]).floor("s") - pd.Timedelta(seconds=1)
-        if not pd.Timestamp(start, tz="UTC") < cutoff < query_end:
+        if not query_start < cutoff < query_end:
             raise
         result = client.timeseries.get_range(**query, end=cutoff)
         query_end = cutoff
@@ -143,10 +147,10 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end):
         quantity = int(stat.quantity)
         if rows.setdefault(key, quantity) != quantity:
             raise ValueError(f"Conflicting open interest for {code} on {stat.trade_date}")
-    return [(*key, qty) for key, qty in sorted(rows.items(), key=lambda item: (item[0][1], item[0][0]))]
+    return [(*key, qty) for key, qty in sorted(rows.items(), key=lambda item: (item[0][1], item[0][0]))], query_end.floor("us").to_pydatetime()
 
 
-def store_rows(url, rows, open_interest=None):
+def store_rows(url, rows, open_interest=None, watermarks=None):
     import psycopg2
     from psycopg2.extras import execute_values
 
@@ -155,7 +159,7 @@ def store_rows(url, rows, open_interest=None):
             cursor.execute("SELECT pg_advisory_xact_lock(hashtext('public.daily_data'))")
             if rows:
                 execute_values(cursor, UPSERT, rows, page_size=1000)
-            if open_interest is not None:
+            if open_interest:
                 cursor.execute("""
                     ALTER TABLE public.daily_data ADD COLUMN IF NOT EXISTS oi bigint CHECK (oi >= 0);
                     COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）〔API 原始〕';
@@ -169,6 +173,71 @@ def store_rows(url, rows, open_interest=None):
                     RETURNING d.contract_code
                 """, open_interest, page_size=1000, fetch=True)
                 print(f"Updated open interest on {len(updated)} matching daily rows", flush=True)
+            if watermarks:
+                execute_values(cursor, """
+                    INSERT INTO public.databento_daily_watermark AS prior (root_code, publication_through)
+                    VALUES %s ON CONFLICT (root_code) DO UPDATE
+                    SET publication_through = GREATEST(prior.publication_through, EXCLUDED.publication_through)
+                """, watermarks)
+
+
+def update_latest(client, url, roots, write):
+    from collections import defaultdict
+
+    import pandas as pd
+    import psycopg2
+
+    now = datetime.now(timezone.utc)
+    target = now.date() - timedelta(days=1)
+    while target.weekday() >= 5:
+        target -= timedelta(days=1)
+    session_start = datetime.combine(target, time(), timezone.utc)
+    session_end = session_start + timedelta(days=1)
+    close = datetime.combine(target, time(13, 20), ZoneInfo("America/Chicago"))
+    with psycopg2.connect(url, connect_timeout=15) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT DISTINCT root_code FROM public.daily_data
+                WHERE trade_date = %s AND root_code = ANY(%s) AND ingest_scope = 'contract_feed'
+            """, (target, list(roots)))
+            current = {root for root, in cursor}
+            cursor.execute("""
+                SELECT root_code, publication_through FROM public.databento_daily_watermark
+                WHERE root_code = ANY(%s)
+            """, (list(roots),))
+            saved = dict(cursor.fetchall())
+
+    remaining = [root for root in roots if root not in current]
+    rows = []
+    if remaining:
+        available = client.metadata.get_dataset_range(DATASET)
+        cutoff = available.get("schema", {}).get("ohlcv-1d", {}).get("end", available["end"])
+        data_end = min(pd.Timestamp(session_end), pd.Timestamp(cutoff).floor("s"))
+        if data_end <= close:
+            raise RuntimeError(f"Databento has not made the completed {target} session available yet")
+        bars = client.timeseries.get_range(
+            dataset=DATASET, symbols=[f"{root}.FUT" for root in remaining], stype_in="parent",
+            schema="ohlcv-1d", start=session_start, end=data_end,
+        ).to_df(price_type="fixed", map_symbols=False)
+        mappings = resolve_symbols(client, bars["instrument_id"].tolist(), target, target + timedelta(days=1))
+        rows = build_rows(bars, mappings, remaining)
+    print(f"Target {target}: {len(rows)} new bars, {len(current)} products already loaded", flush=True)
+    counts = Counter(row[2] for row in rows)
+    for root in remaining:
+        print(f"{root}: {counts[root]} contracts", flush=True)
+
+    catch_up = defaultdict(list)
+    for root in roots:
+        catch_up[saved.get(root, session_start)].append(root)
+    for start, products in catch_up.items():
+        values, through = fetch_open_interest(
+            client, [f"{root}.FUT" for root in products], products,
+            start.date() - timedelta(days=7), target, now, publication_start=start,
+        )
+        print(f"{','.join(products)}: {len(values)} open interest values in the new publication window", flush=True)
+        if write:
+            batch = [row for row in rows if row[2] in products]
+            store_rows(url, batch, values, [(root, through) for root in products] if through else None)
 
 
 def main():
@@ -178,9 +247,22 @@ def main():
     parser.add_argument("--end", type=date.fromisoformat, help="Last trading date, inclusive")
     parser.add_argument("--write", action="store_true", help="Upsert into Supabase")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--latest", action="store_true", help="Load only the latest completed weekday and new statistics publications")
     mode.add_argument("--open-interest-only", action="store_true", help="Only add open interest to existing bars")
     mode.add_argument("--with-open-interest", action="store_true", help="Load bars and their open interest")
     args = parser.parse_args()
+
+    api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if args.latest:
+        if args.start or args.end:
+            parser.error("--latest does not take a date range")
+        if not api_key or not url:
+            parser.error("DATABENTO_API_KEY and DATABASE_URL are required with --latest")
+        import databento as db
+
+        update_latest(db.Historical(api_key), url, tuple(dict.fromkeys(args.roots)), args.write)
+        return
 
     today = datetime.now(timezone.utc).date()
     end = args.end or today - timedelta(days=1)
@@ -194,10 +276,8 @@ def main():
     if start > end:
         print("Skip: CBOT target date range contains only weekend days")
         return
-    api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
     if not api_key:
         parser.error("DATABENTO_API_KEY is required")
-    url = os.environ.get("DATABASE_URL", "").strip()
     if args.write and not url:
         parser.error("DATABASE_URL is required with --write")
 
@@ -209,7 +289,7 @@ def main():
     open_interest = None
     if args.open_interest_only or args.with_open_interest:
         publication_end = min(today, end + timedelta(days=5))
-        open_interest = fetch_open_interest(client, parents, args.roots, start, end, publication_end)
+        open_interest, _ = fetch_open_interest(client, parents, args.roots, start, end, publication_end)
         print(f"Databento returned {len(open_interest)} outright contract-date open interest values", flush=True)
         if args.open_interest_only:
             if not open_interest:
