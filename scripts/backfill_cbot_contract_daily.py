@@ -94,12 +94,28 @@ def build_rows(bars, mappings, roots):
 
 def fetch_open_interest(client, parents, roots, start, end, publication_end):
     import pandas as pd
-    from databento import StatType
+    from databento import BentoClientError, StatType
 
-    statistics = client.timeseries.get_range(
+    available = client.metadata.get_dataset_range(DATASET)
+    statistics_end = available.get("schema", {}).get("statistics", {}).get("end", available["end"])
+    query_end = min(pd.Timestamp(publication_end, tz="UTC"), pd.Timestamp(statistics_end))
+    query = dict(
         dataset=DATASET, symbols=parents, stype_in="parent", schema="statistics",
-        start=start.isoformat(), end=publication_end.isoformat(),
-    ).to_df(price_type="fixed", map_symbols=False)
+        start=start.isoformat(),
+    )
+    try:
+        result = client.timeseries.get_range(**query, end=query_end)
+    except BentoClientError as exc:
+        permitted = re.search(r"end time before (\d{4}-\d\d-\d\dT[\d:.]+Z)", str(exc))
+        if not permitted:
+            raise
+        cutoff = pd.Timestamp(permitted[1]).floor("s") - pd.Timedelta(seconds=1)
+        if not pd.Timestamp(start, tz="UTC") < cutoff < query_end:
+            raise
+        result = client.timeseries.get_range(**query, end=cutoff)
+        query_end = cutoff
+    print(f"Statistics publication data through {query_end.isoformat()}", flush=True)
+    statistics = result.to_df(price_type="fixed", map_symbols=False)
     print(f"Statistics API fields: {statistics.index.name}, {', '.join(statistics.columns)}", flush=True)
     print(f"Statistics API types: {sorted(statistics['stat_type'].unique().tolist())}", flush=True)
 
