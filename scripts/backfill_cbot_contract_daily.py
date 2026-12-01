@@ -1,4 +1,4 @@
-"""Load Databento CBOT outright futures OHLCV. Defaults to a read-only preview."""
+"""Load Databento CBOT outright futures OHLCV and optional open interest."""
 
 import argparse
 from collections import Counter
@@ -64,18 +64,22 @@ def resolve_symbols(client, instrument_ids, start, end):
     return mappings
 
 
+def resolve_symbol_on(mappings, instrument_id, trade_date):
+    matches = {
+        symbol for start, end, symbol in mappings.get(instrument_id, ())
+        if start <= trade_date < end
+    }
+    if len(matches) != 1:
+        raise ValueError(f"Unresolved instrument {instrument_id} on {trade_date}")
+    return next(iter(matches))
+
+
 def build_rows(bars, mappings, roots):
     rows = {}
     for bar in bars.itertuples():
         # These CBOT grain sessions begin and end within the bar's UTC date.
         trade_date = bar.Index.date()
-        matches = {
-            symbol for start, end, symbol in mappings.get(bar.instrument_id, ())
-            if start <= trade_date < end
-        }
-        if len(matches) != 1:
-            raise ValueError(f"Unresolved instrument {bar.instrument_id} on {trade_date}")
-        raw_symbol, = matches
+        raw_symbol = resolve_symbol_on(mappings, bar.instrument_id, trade_date)
         contract = parse_contract(raw_symbol, trade_date)
         if contract is None or contract[0] not in roots or bar.volume == 0:
             continue
@@ -88,14 +92,63 @@ def build_rows(bars, mappings, roots):
     return sorted(rows.values(), key=lambda row: (row[1], row[2], row[4]))
 
 
-def store_rows(url, rows):
+def fetch_open_interest(client, parents, roots, start, end, publication_end):
+    import pandas as pd
+    from databento import StatType
+
+    statistics = client.timeseries.get_range(
+        dataset=DATASET, symbols=parents, stype_in="parent", schema="statistics",
+        start=start.isoformat(), end=publication_end.isoformat(),
+    ).to_df(price_type="fixed", map_symbols=False)
+    print(f"Statistics API fields: {statistics.index.name}, {', '.join(statistics.columns)}", flush=True)
+    print(f"Statistics API types: {sorted(statistics['stat_type'].unique().tolist())}", flush=True)
+
+    interest = statistics.loc[statistics["stat_type"] == int(StatType.OPEN_INTEREST)].copy()
+    interest["trade_date"] = interest["ts_ref"].dt.date
+    interest = interest.loc[interest["trade_date"].between(start, end)]
+    # The last publication for a reference date may correct an earlier value.
+    interest = interest.sort_values([statistics.index.name, "sequence"], kind="stable")
+    interest = interest.drop_duplicates(["instrument_id", "trade_date"], keep="last")
+    mappings = resolve_symbols(client, interest["instrument_id"].tolist(), start, end + timedelta(days=1))
+    rows = {}
+    for stat in interest.itertuples():
+        if stat.update_action == 2 or pd.isna(stat.quantity) or not 0 <= stat.quantity < 2**63 - 1:
+            continue
+        symbol = resolve_symbol_on(mappings, stat.instrument_id, stat.trade_date)
+        contract = parse_contract(symbol, stat.trade_date)
+        if contract is None or contract[0] not in roots:
+            continue
+        _, code, _ = contract
+        key = code, stat.trade_date
+        quantity = int(stat.quantity)
+        if rows.setdefault(key, quantity) != quantity:
+            raise ValueError(f"Conflicting open interest for {code} on {stat.trade_date}")
+    return [(*key, qty) for key, qty in sorted(rows.items(), key=lambda item: (item[0][1], item[0][0]))]
+
+
+def store_rows(url, rows, open_interest=None):
     import psycopg2
     from psycopg2.extras import execute_values
 
     with psycopg2.connect(url, connect_timeout=15) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(hashtext('public.daily_data'))")
-            execute_values(cursor, UPSERT, rows, page_size=1000)
+            if rows:
+                execute_values(cursor, UPSERT, rows, page_size=1000)
+            if open_interest is not None:
+                cursor.execute("""
+                    ALTER TABLE public.daily_data ADD COLUMN IF NOT EXISTS oi bigint CHECK (oi >= 0);
+                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）';
+                    NOTIFY pgrst, 'reload schema';
+                """)
+                updated = execute_values(cursor, """
+                    UPDATE public.daily_data d SET oi = incoming.oi, updated_at = now()
+                    FROM (VALUES %s) AS incoming(contract_code, trade_date, oi)
+                    WHERE d.contract_code = incoming.contract_code AND d.trade_date = incoming.trade_date
+                      AND d.ingest_scope = 'contract_feed' AND d.oi IS DISTINCT FROM incoming.oi
+                    RETURNING d.contract_code
+                """, open_interest, page_size=1000, fetch=True)
+                print(f"Updated open interest on {len(updated)} matching daily rows", flush=True)
 
 
 def main():
@@ -104,6 +157,9 @@ def main():
     parser.add_argument("--start", type=date.fromisoformat, help="First trading date, inclusive")
     parser.add_argument("--end", type=date.fromisoformat, help="Last trading date, inclusive")
     parser.add_argument("--write", action="store_true", help="Upsert into Supabase")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--open-interest-only", action="store_true", help="Only add open interest to existing bars")
+    mode.add_argument("--with-open-interest", action="store_true", help="Load bars and their open interest")
     args = parser.parse_args()
 
     today = datetime.now(timezone.utc).date()
@@ -122,8 +178,20 @@ def main():
 
     client = db.Historical(api_key)
     end_exclusive = end + timedelta(days=1)
+    parents = [f"{root}.FUT" for root in dict.fromkeys(args.roots)]
+    open_interest = None
+    if args.open_interest_only or args.with_open_interest:
+        publication_end = min(today, end + timedelta(days=5))
+        open_interest = fetch_open_interest(client, parents, args.roots, start, end, publication_end)
+        print(f"Databento returned {len(open_interest)} outright contract-date open interest values", flush=True)
+        if args.open_interest_only:
+            if not open_interest:
+                parser.exit(1, "No outright open interest values were published in this range\n")
+            if args.write:
+                store_rows(url, [], open_interest)
+            return
     bars = client.timeseries.get_range(
-        dataset=DATASET, symbols=[f"{root}.FUT" for root in dict.fromkeys(args.roots)],
+        dataset=DATASET, symbols=parents,
         stype_in="parent", schema="ohlcv-1d", start=start.isoformat(), end=end_exclusive.isoformat(),
     ).to_df(price_type="fixed", map_symbols=False)
     mappings = resolve_symbols(client, bars["instrument_id"].tolist(), start, end_exclusive)
@@ -132,7 +200,7 @@ def main():
         parser.exit(1, f"No outright futures bars from {start} to {end}\n")
 
     if args.write:
-        store_rows(url, rows)
+        store_rows(url, rows, open_interest)
     counts = Counter((row[1], row[2]) for row in rows)
     print(f"{'Written' if args.write else 'Preview'} {len(rows)} actual contract daily bars")
     for (trade_date, root), count in sorted(counts.items()):

@@ -10,6 +10,10 @@ on:
       end_date:
         description: Last trading date (inclusive). Defaults to yesterday UTC.
         required: false
+      open_interest_only:
+        description: Only backfill open interest for existing daily bars
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,15 +33,21 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: pip install databento==0.91.0 psycopg2-binary
-      - name: Backfill ZS actual contract daily bars
+      - name: Backfill ZS actual contract daily bars and open interest
         env:
           DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY || secrets.DATABENTO || secrets.DATAMENTO || secrets.DATAMENTO_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           START_DATE: ${{ inputs.start_date }}
           END_DATE: ${{ inputs.end_date }}
+          OPEN_INTEREST_ONLY: ${{ inputs.open_interest_only }}
         run: |
           set -euo pipefail
           args=(--roots ZS --start "$START_DATE" --write)
+          if [[ "$OPEN_INTEREST_ONLY" == 'true' ]]; then
+            args+=(--open-interest-only)
+          else
+            args+=(--with-open-interest)
+          fi
           if [[ -n "$END_DATE" ]]; then
             args+=(--end "$END_DATE")
           fi
