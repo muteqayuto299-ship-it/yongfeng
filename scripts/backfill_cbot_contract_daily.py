@@ -189,7 +189,7 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
             if open_interest:
                 cursor.execute("""
                     ALTER TABLE public.daily_data ADD COLUMN IF NOT EXISTS oi bigint CHECK (oi >= 0);
-                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）〔API 原始〕';
+                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）';
                     NOTIFY pgrst, 'reload schema';
                 """)
                 updated = execute_values(cursor, """
