@@ -158,7 +158,7 @@ def store_rows(url, rows, open_interest=None):
             if open_interest is not None:
                 cursor.execute("""
                     ALTER TABLE public.daily_data ADD COLUMN IF NOT EXISTS oi bigint CHECK (oi >= 0);
-                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）';
+                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）〔API 原始〕';
                     NOTIFY pgrst, 'reload schema';
                 """)
                 updated = execute_values(cursor, """
