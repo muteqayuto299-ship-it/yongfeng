@@ -16,7 +16,7 @@ MONTHS = {letter: month for month, letter in enumerate("FGHJKMNQUVXZ", 1)}
 SYMBOL = re.compile(r"(ZS|ZL|ZM|ZC|ZW)([FGHJKMNQUVXZ])(\d{1,2}|\d{4})")
 UPSERT = """
     INSERT INTO public.daily_data AS old (
-        contract_code, trade_date, root_code, raw_symbol, delivery_month,
+        contract_code, trade_date, root_code, raw_symbol, delivery_month_date,
         open, high, low, close, vol
     ) VALUES %s
     ON CONFLICT (contract_code, trade_date) DO UPDATE SET
