@@ -139,15 +139,25 @@ def enumerate_codes(variety_sina: str):
     raise RuntimeError(f"source_contract_list_failed:{variety_sina}:{type(last_error).__name__}:{last_error}")
 
 
-def load_holidays():
+def load_closed_days(as_of: date, scheduled: bool):
     with closing(psycopg2.connect(DATABASE_URL, connect_timeout=10,
                                   options="-c default_transaction_read_only=on -c statement_timeout=10000")) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT holiday_date FROM public.holiday WHERE holiday_date >= %s", (START,))
+            if scheduled:
+                cur.execute("SELECT public.is_cn_futures_trading_day(%s)", (as_of,))
+                if not cur.fetchone()[0]:
+                    return None
+            # Include the next week because night trading can carry a future trade date.
+            cur.execute("""
+                SELECT d.day
+                FROM generate_series(0, %s::date - %s::date + 7) AS n(offset_days)
+                CROSS JOIN LATERAL (SELECT %s::date + n.offset_days AS day) AS d
+                WHERE NOT public.is_cn_futures_trading_day(d.day)
+            """, (as_of, START, START))
             return frozenset(day for day, in cur)
 
 
-def fetch_history(code: str, holidays):
+def fetch_history(code: str, closed_days):
     """返回日线；[] 表示合约存在但新浪没有历史日线，None 表示真实抓取失败。"""
     for attempt in range(3):
         try:
@@ -161,7 +171,7 @@ def fetch_history(code: str, holidays):
                     d = date.fromisoformat(d[:10])
                 elif isinstance(d, datetime):
                     d = d.date()
-                if d < START or d.weekday() >= 5 or d in holidays:
+                if d < START or d in closed_days:
                     continue
                 rows.append((
                     d,
@@ -260,12 +270,9 @@ def main():
     )
     scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
     beijing_today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    if scheduled and beijing_today.weekday() >= 5:
-        LOG.info("skip calendar date=%s reason=weekend market=CN", beijing_today)
-        return
-    holidays = load_holidays()
-    if scheduled and beijing_today in holidays:
-        LOG.info("skip calendar date=%s reason=holiday market=CN", beijing_today)
+    closed_days = load_closed_days(beijing_today, scheduled)
+    if closed_days is None:
+        LOG.info("skip calendar date=%s reason=market_closed market=CN", beijing_today)
         return
     dry = "--dry" in sys.argv
     total = 0
@@ -283,7 +290,7 @@ def main():
         # 同一品种内并发抓取、在主线程汇总，避免共享数据库连接。
         with ThreadPoolExecutor(max_workers=OPTION_WORKERS, thread_name_prefix="option") as pool:
             future_meta = {
-                pool.submit(fetch_history, sym, holidays): (sym, otype, underlying, strike)
+                pool.submit(fetch_history, sym, closed_days): (sym, otype, underlying, strike)
                 for sym, otype, underlying, strike in codes
             }
             for i, future in enumerate(as_completed(future_meta), 1):
