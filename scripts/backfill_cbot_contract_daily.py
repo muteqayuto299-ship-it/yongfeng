@@ -79,6 +79,8 @@ def build_rows(bars, mappings, roots):
     for bar in bars.itertuples():
         # These CBOT grain sessions begin and end within the bar's UTC date.
         trade_date = bar.Index.date()
+        if trade_date.weekday() >= 5:
+            continue
         raw_symbol = resolve_symbol_on(mappings, bar.instrument_id, trade_date)
         contract = parse_contract(raw_symbol, trade_date)
         if contract is None or contract[0] not in roots or bar.volume == 0:
@@ -121,7 +123,9 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end):
 
     interest = statistics.loc[statistics["stat_type"] == int(StatType.OPEN_INTEREST)].copy()
     interest["trade_date"] = interest["ts_ref"].dt.date
-    interest = interest.loc[interest["trade_date"].between(start, end)]
+    interest = interest.loc[
+        interest["trade_date"].between(start, end) & (interest["ts_ref"].dt.weekday < 5)
+    ]
     # The last publication for a reference date may correct an earlier value.
     interest = interest.sort_values([statistics.index.name, "sequence"], kind="stable")
     interest = interest.drop_duplicates(["instrument_id", "trade_date"], keep="last")
@@ -183,6 +187,13 @@ def main():
     start = args.start or end - timedelta(days=6)
     if not start <= end < today:
         parser.error("Use a valid historical date range ending before today UTC")
+    while start.weekday() >= 5:
+        start += timedelta(days=1)
+    while end.weekday() >= 5:
+        end -= timedelta(days=1)
+    if start > end:
+        print("Skip: CBOT target date range contains only weekend days")
+        return
     api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
     if not api_key:
         parser.error("DATABENTO_API_KEY is required")

@@ -25,8 +25,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import psycopg2
 import akshare as ak
-from datetime import date
+from contextlib import closing
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # 安全网：AkShare 的新浪函数未显式传 timeout；仅设 socket 默认值不足以阻止
 # requests 长时间挂起。因此在此为所有 requests 调用注入确定超时。
@@ -137,7 +139,15 @@ def enumerate_codes(variety_sina: str):
     raise RuntimeError(f"source_contract_list_failed:{variety_sina}:{type(last_error).__name__}:{last_error}")
 
 
-def fetch_history(code: str):
+def load_holidays():
+    with closing(psycopg2.connect(DATABASE_URL, connect_timeout=10,
+                                  options="-c default_transaction_read_only=on -c statement_timeout=10000")) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT holiday_date FROM public.holiday WHERE holiday_date >= %s", (START,))
+            return frozenset(day for day, in cur)
+
+
+def fetch_history(code: str, holidays):
     """返回日线；[] 表示合约存在但新浪没有历史日线，None 表示真实抓取失败。"""
     for attempt in range(3):
         try:
@@ -149,7 +159,9 @@ def fetch_history(code: str):
                 d = r["date"]
                 if isinstance(d, str):
                     d = date.fromisoformat(d[:10])
-                if d < START:
+                elif isinstance(d, datetime):
+                    d = d.date()
+                if d < START or d.weekday() >= 5 or d in holidays:
                     continue
                 rows.append((
                     d,
@@ -246,6 +258,15 @@ def main():
             logging.StreamHandler(),
         ],
     )
+    scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+    beijing_today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    if scheduled and beijing_today.weekday() >= 5:
+        LOG.info("skip calendar date=%s reason=weekend market=CN", beijing_today)
+        return
+    holidays = load_holidays()
+    if scheduled and beijing_today in holidays:
+        LOG.info("skip calendar date=%s reason=holiday market=CN", beijing_today)
+        return
     dry = "--dry" in sys.argv
     total = 0
     LOG.info("=== option daily update START (workers=%d) ===", OPTION_WORKERS)
@@ -262,7 +283,7 @@ def main():
         # 同一品种内并发抓取、在主线程汇总，避免共享数据库连接。
         with ThreadPoolExecutor(max_workers=OPTION_WORKERS, thread_name_prefix="option") as pool:
             future_meta = {
-                pool.submit(fetch_history, sym): (sym, otype, underlying, strike)
+                pool.submit(fetch_history, sym, holidays): (sym, otype, underlying, strike)
                 for sym, otype, underlying, strike in codes
             }
             for i, future in enumerate(as_completed(future_meta), 1):
