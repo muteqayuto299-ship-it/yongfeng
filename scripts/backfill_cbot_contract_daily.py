@@ -22,11 +22,11 @@ UPSERT = """
     ON CONFLICT (contract_code, trade_date) DO UPDATE SET
         raw_symbol = EXCLUDED.raw_symbol, open = EXCLUDED.open,
         high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
-        vol = EXCLUDED.vol, ingest_scope = EXCLUDED.ingest_scope, updated_at = now()
-    WHERE (old.raw_symbol, old.open, old.high, old.low, old.close, old.vol, old.ingest_scope)
+        vol = EXCLUDED.vol, roll_rule = EXCLUDED.roll_rule, updated_at = now()
+    WHERE (old.raw_symbol, old.open, old.high, old.low, old.close, old.vol, old.roll_rule)
        IS DISTINCT FROM
           (EXCLUDED.raw_symbol, EXCLUDED.open, EXCLUDED.high, EXCLUDED.low,
-           EXCLUDED.close, EXCLUDED.vol, EXCLUDED.ingest_scope)
+           EXCLUDED.close, EXCLUDED.vol, EXCLUDED.roll_rule)
 """
 
 
@@ -196,7 +196,7 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
                     UPDATE public.daily_data d SET oi = incoming.oi, updated_at = now()
                     FROM (VALUES %s) AS incoming(contract_code, trade_date, oi)
                     WHERE d.contract_code = incoming.contract_code AND d.trade_date = incoming.trade_date
-                      AND d.ingest_scope = 'contract_feed' AND d.oi IS DISTINCT FROM incoming.oi
+                      AND d.roll_rule IS NULL AND d.oi IS DISTINCT FROM incoming.oi
                     RETURNING d.contract_code
                 """, open_interest, page_size=1000, fetch=True)
                 print(f"Updated open interest on {len(updated)} matching daily rows", flush=True)
@@ -225,7 +225,7 @@ def update_latest(client, url, roots, write):
         with connection.cursor() as cursor:
             cursor.execute("""
                 SELECT DISTINCT root_code FROM public.daily_data
-                WHERE trade_date = %s AND root_code = ANY(%s) AND ingest_scope = 'contract_feed'
+                WHERE trade_date = %s AND root_code = ANY(%s) AND roll_rule IS NULL
             """, (target, list(roots)))
             current = {root for root, in cursor}
             cursor.execute("""
