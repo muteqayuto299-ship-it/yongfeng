@@ -75,6 +75,21 @@ def resolve_symbol_on(mappings, instrument_id, trade_date):
     return next(iter(matches))
 
 
+def resolve_intraday_definitions(client, instrument_ids, session_start, available_end):
+    target = session_start.date()
+    mappings = {}
+    remaining = iter(sorted(set(instrument_ids)))
+    while batch := list(islice(remaining, 1000)):
+        definitions = client.timeseries.get_range(
+            dataset=DATASET, schema="definition", stype_in="instrument_id", symbols=batch,
+            start=session_start, end=available_end,
+        ).to_df(map_symbols=False)
+        pairs = definitions[["instrument_id", "raw_symbol"]].drop_duplicates()
+        for instrument_id, symbol in pairs.itertuples(index=False, name=None):
+            mappings.setdefault(instrument_id, []).append((target, target + timedelta(days=1), symbol))
+    return mappings
+
+
 def build_rows(bars, mappings, roots):
     rows = {}
     for bar in bars.itertuples():
@@ -133,7 +148,19 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end, pub
     # The last publication for a reference date may correct an earlier value.
     interest = interest.sort_values([statistics.index.name, "sequence"], kind="stable")
     interest = interest.drop_duplicates(["instrument_id", "trade_date"], keep="last")
-    mappings = resolve_symbols(client, interest["instrument_id"].tolist(), start, end + timedelta(days=1))
+    mappings = {}
+    if not interest.empty:
+        first_ref, last_ref = interest["trade_date"].min(), interest["trade_date"].max()
+        last_start = datetime.combine(last_ref, time(), timezone.utc)
+        if last_start + timedelta(days=1) > query_end:
+            prior = interest.loc[interest["trade_date"] < last_ref]
+            mappings = resolve_symbols(client, prior["instrument_id"].tolist(), first_ref, last_ref)
+            recent_ids = interest.loc[interest["trade_date"] == last_ref, "instrument_id"].tolist()
+            recent = resolve_intraday_definitions(client, recent_ids, last_start, query_end)
+            for instrument_id, intervals in recent.items():
+                mappings.setdefault(instrument_id, []).extend(intervals)
+        else:
+            mappings = resolve_symbols(client, interest["instrument_id"].tolist(), first_ref, last_ref + timedelta(days=1))
     rows = {}
     for stat in interest.itertuples():
         if stat.update_action == 2 or pd.isna(stat.quantity) or not 0 <= stat.quantity < 2**63 - 1:
@@ -219,7 +246,11 @@ def update_latest(client, url, roots, write):
             dataset=DATASET, symbols=[f"{root}.FUT" for root in remaining], stype_in="parent",
             schema="ohlcv-1d", start=session_start, end=data_end,
         ).to_df(price_type="fixed", map_symbols=False)
-        mappings = resolve_symbols(client, bars["instrument_id"].tolist(), target, target + timedelta(days=1))
+        ids = bars["instrument_id"].tolist()
+        if data_end < session_end:
+            mappings = resolve_intraday_definitions(client, ids, session_start, data_end)
+        else:
+            mappings = resolve_symbols(client, ids, target, target + timedelta(days=1))
         rows = build_rows(bars, mappings, remaining)
     print(f"Target {target}: {len(rows)} new bars, {len(current)} products already loaded", flush=True)
     counts = Counter(row[2] for row in rows)
