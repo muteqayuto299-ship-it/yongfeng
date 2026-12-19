@@ -1,7 +1,7 @@
 """Load Databento CBOT outright futures OHLCV and optional open interest."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import islice
@@ -137,6 +137,8 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end, pub
         query_end = cutoff
     print(f"Statistics publication data through {query_end.isoformat()}", flush=True)
     statistics = result.to_df(price_type="fixed", map_symbols=False)
+    if statistics.empty:
+        return [], query_end.floor("us").to_pydatetime()
     print(f"Statistics API fields: {statistics.index.name}, {', '.join(statistics.columns)}", flush=True)
     print(f"Statistics API types: {sorted(statistics['stat_type'].unique().tolist())}", flush=True)
 
@@ -187,11 +189,6 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
             if rows:
                 execute_values(cursor, UPSERT, rows, page_size=1000)
             if open_interest:
-                cursor.execute("""
-                    ALTER TABLE public.daily_data ADD COLUMN IF NOT EXISTS oi bigint CHECK (oi >= 0);
-                    COMMENT ON COLUMN public.daily_data.oi IS '持仓量（手）';
-                    NOTIFY pgrst, 'reload schema';
-                """)
                 updated = execute_values(cursor, """
                     UPDATE public.daily_data d SET oi = incoming.oi, updated_at = now()
                     FROM (VALUES %s) AS incoming(contract_code, trade_date, oi)
@@ -208,67 +205,154 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
                 """, watermarks)
 
 
-def update_latest(client, url, roots, write):
-    from collections import defaultdict
+# Before this session four products used a continuous contract. Historical
+# expansion is an explicit backfill, never part of the recurring download.
+OUTRIGHT_START = date(2026, 11, 30)
+DAY = timedelta(days=1)
 
+
+def grain_sessions(start, end):
+    """CBOT grains full closures. Short sessions are still trading dates."""
+    from pandas.tseries.holiday import (
+        AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay,
+        USMartinLutherKingJr, USMemorialDay, USPresidentsDay,
+        USThanksgivingDay, nearest_workday, sunday_to_monday,
+    )
+
+    if end < start:
+        return []
+    calendar = AbstractHolidayCalendar(rules=[
+        Holiday("New Year", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, observance=nearest_workday),
+        Holiday("Independence Day", month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday("Christmas", month=12, day=25, observance=nearest_workday),
+    ])
+    closed = set(calendar.holidays(start, end).date)
+    days = (start + i * DAY for i in range((end - start).days + 1))
+    return [day for day in days if day.weekday() < 5 and day not in closed]
+
+
+def missing_sessions(sessions, roots, coverage):
+    # A later successful run must not hide an earlier hole.
+    for day in reversed(sessions):
+        missing = [root for root in roots if (day, root) not in coverage]
+        if missing:
+            yield day, missing
+
+
+def session_rows(client, day, products, cutoff):
+    start = datetime.combine(day, time(), timezone.utc)
+    end = min(start + DAY, cutoff)
+    close = datetime.combine(day, time(13, 20), ZoneInfo("America/Chicago"))
+    if end <= close:
+        return []
+    bars = client.timeseries.get_range(
+        dataset=DATASET, symbols=[f"{root}.FUT" for root in products],
+        stype_in="parent", schema="ohlcv-1d", start=start, end=end,
+    ).to_df(price_type="fixed", map_symbols=False)
+    if bars.empty:
+        return []
+    ids = bars["instrument_id"].tolist()
+    if end < start + DAY:
+        mappings = resolve_intraday_definitions(client, ids, start, end)
+    else:
+        mappings = resolve_symbols(client, ids, day, day + DAY)
+    rows = build_rows(bars, mappings, products)
+    if any(row[1] != day for row in rows):
+        raise ValueError(f"Unexpected bar date for {day}")
+    return rows
+
+
+def update_latest(client, url, roots, write):
     import pandas as pd
     import psycopg2
 
     now = datetime.now(timezone.utc)
-    target = now.date() - timedelta(days=1)
-    while target.weekday() >= 5:
-        target -= timedelta(days=1)
-    session_start = datetime.combine(target, time(), timezone.utc)
-    session_end = session_start + timedelta(days=1)
-    close = datetime.combine(target, time(13, 20), ZoneInfo("America/Chicago"))
+    sessions = grain_sessions(OUTRIGHT_START, now.date() - DAY)
+    if not sessions:
+        return
+    target = sessions[-1]
     with psycopg2.connect(url, connect_timeout=15) as connection:
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT DISTINCT root_code FROM public.daily_data
-                WHERE trade_date = %s AND root_code = ANY(%s) AND roll_rule IS NULL
-            """, (target, list(roots)))
-            current = {root for root, in cursor}
+                SELECT trade_date, root_code, count(oi)
+                FROM public.daily_data
+                WHERE trade_date BETWEEN %s AND %s AND root_code = ANY(%s)
+                  AND roll_rule IS NULL AND source = 'Databento'
+                GROUP BY trade_date, root_code
+            """, (sessions[0], target, list(roots)))
+            coverage = {(day, root): count for day, root, count in cursor}
             cursor.execute("""
                 SELECT root_code, publication_through FROM public.databento_daily_watermark
                 WHERE root_code = ANY(%s)
             """, (list(roots),))
             saved = dict(cursor.fetchall())
 
-    remaining = [root for root in roots if root not in current]
-    rows = []
-    if remaining:
+    gaps = list(missing_sessions(sessions, roots, coverage))
+    print(f"Latest session {target}, missing product-days: {sum(len(g) for _, g in gaps)}", flush=True)
+    failures = []
+    recovered = set()
+    if gaps:
         available = client.metadata.get_dataset_range(DATASET)
         cutoff = available.get("schema", {}).get("ohlcv-1d", {}).get("end", available["end"])
-        data_end = min(pd.Timestamp(session_end), pd.Timestamp(cutoff).floor("s"))
-        if data_end <= close:
-            raise RuntimeError(f"Databento has not made the completed {target} session available yet")
-        bars = client.timeseries.get_range(
-            dataset=DATASET, symbols=[f"{root}.FUT" for root in remaining], stype_in="parent",
-            schema="ohlcv-1d", start=session_start, end=data_end,
-        ).to_df(price_type="fixed", map_symbols=False)
-        ids = bars["instrument_id"].tolist()
-        if data_end < session_end:
-            mappings = resolve_intraday_definitions(client, ids, session_start, data_end)
-        else:
-            mappings = resolve_symbols(client, ids, target, target + timedelta(days=1))
-        rows = build_rows(bars, mappings, remaining)
-    print(f"Target {target}: {len(rows)} new bars, {len(current)} products already loaded", flush=True)
-    counts = Counter(row[2] for row in rows)
-    for root in remaining:
-        print(f"{root}: {counts[root]} contracts", flush=True)
+        cutoff = min(now, pd.to_datetime(cutoff, utc=True).floor("s").to_pydatetime())
+    for day, products in gaps:
+        try:
+            rows = session_rows(client, day, products, cutoff)
+            if write and rows:
+                store_rows(url, rows)
+            counts = Counter(row[2] for row in rows)
+            print(f"{day} contract counts: {dict(counts)}", flush=True)
+            for root in products:
+                if counts[root]:
+                    coverage[day, root] = 0
+                    recovered.add((day, root))
+                else:
+                    print(f"::warning::{day} {root} pending, retry on next run", flush=True)
+                    if day < target:
+                        failures.append(f"{day} {root} missing")
+        except Exception as exc:
+            print(f"::error::{day} bar sync failed: {type(exc).__name__}", flush=True)
+            failures.append(str(day))
 
-    catch_up = defaultdict(list)
+    # Statistics are published after trading. Commit bars independently. For
+    # rescued days behind the cursor, replay only their publication windows.
+    replay = defaultdict(list)
+    incremental = defaultdict(list)
     for root in roots:
-        catch_up[saved.get(root, session_start)].append(root)
-    for start, products in catch_up.items():
+        through = saved.get(root, datetime.combine(target, time(), timezone.utc))
+        incremental[through].append(root)
+        for day in sessions:
+            if coverage.get((day, root)) != 0 or day >= through.date():
+                continue
+            # Replay a delayed bar immediately. Recheck old empty sessions
+            # once per week, not on every redundant scheduled run.
+            weekly_check = through.date().isocalendar()[:2] != now.date().isocalendar()[:2]
+            if (day, root) in recovered or weekly_check:
+                replay[day].append(root)
+
+    for day, products in replay.items():
+        # Include the next several publication dates, including weekends.
+        start = datetime.combine(day, time(), timezone.utc)
+        end = min(start + 5 * DAY, now)
+        values, _ = fetch_open_interest(
+            client, [f"{root}.FUT" for root in products], products, day, day, end,
+        )
+        if write and values:
+            store_rows(url, [], values)
+        print(f"{day}: {len(values)} historical OI records", flush=True)
+
+    for start, products in incremental.items():
         values, through = fetch_open_interest(
             client, [f"{root}.FUT" for root in products], products,
-            start.date() - timedelta(days=7), target, now, publication_start=start,
+            start.date() - 7 * DAY, target, now, publication_start=start,
         )
-        print(f"{','.join(products)}: {len(values)} open interest values in the new publication window", flush=True)
-        if write:
-            batch = [row for row in rows if row[2] in products]
-            store_rows(url, batch, values, [(root, through) for root in products] if through else None)
+        if write and through:
+            store_rows(url, [], values, [(root, through) for root in products])
+    if failures:
+        raise RuntimeError(f"Unresolved sessions (will retry): {failures}")
 
 
 def main():
@@ -278,7 +362,7 @@ def main():
     parser.add_argument("--end", type=date.fromisoformat, help="Last trading date, inclusive")
     parser.add_argument("--write", action="store_true", help="Upsert into Supabase")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--latest", action="store_true", help="Load only the latest completed weekday and new statistics publications")
+    mode.add_argument("--latest", action="store_true", help="Reconcile completed CBOT sessions and new statistics publications")
     mode.add_argument("--open-interest-only", action="store_true", help="Only add open interest to existing bars")
     mode.add_argument("--with-open-interest", action="store_true", help="Load bars and their open interest")
     args = parser.parse_args()
