@@ -145,7 +145,7 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end, pub
     interest = statistics.loc[statistics["stat_type"] == int(StatType.OPEN_INTEREST)].copy()
     interest["trade_date"] = interest["ts_ref"].dt.date
     interest = interest.loc[
-        interest["trade_date"].between(start, end) & (interest["ts_ref"].dt.weekday < 5)
+        interest["trade_date"].between(start, end) & (interest["ts_ref"].dt.day_of_week < 5)
     ]
     # The last publication for a reference date may correct an earlier value.
     interest = interest.sort_values([statistics.index.name, "sequence"], kind="stable")
@@ -324,13 +324,13 @@ def update_latest(client, url, roots, write):
     for root in roots:
         through = saved.get(root, datetime.combine(target, time(), timezone.utc))
         incremental[through].append(root)
+        weekly_check = through.date().isocalendar()[:2] != now.date().isocalendar()[:2]
         for day in sessions:
             if coverage.get((day, root)) != 0 or day >= through.date():
                 continue
             # Replay a delayed bar immediately. Recheck old empty sessions
             # once per week, not on every redundant scheduled run.
-            weekly_check = through.date().isocalendar()[:2] != now.date().isocalendar()[:2]
-            if (day, root) in recovered or weekly_check:
+            if (day, root) in recovered or (weekly_check and target - day <= 28 * DAY):
                 replay[day].append(root)
 
     for day, products in replay.items():
@@ -408,7 +408,8 @@ def main():
         print(f"Databento returned {len(open_interest)} outright contract-date open interest values", flush=True)
         if args.open_interest_only:
             if not open_interest:
-                parser.exit(1, "No outright open interest values were published in this range\n")
+                print("::warning::No outright open interest values published for this range; existing values preserved")
+                return
             if args.write:
                 store_rows(url, [], open_interest)
             return

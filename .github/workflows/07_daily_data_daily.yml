@@ -2,7 +2,9 @@ name: 07-CBOT actual contract daily update
 
 on:
   schedule:
-    - cron: '17 6,10,14 * * 2-6'
+    # UTC. Keep a daily fallback for late Friday data and statistics.
+    - cron: '17 6,10 * * 2-6'
+    - cron: '17 14 * * *'
   workflow_dispatch:
 
 permissions:
