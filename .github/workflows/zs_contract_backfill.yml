@@ -15,6 +15,10 @@ on:
       end_date:
         description: Last trading date (inclusive). Defaults to yesterday UTC.
         required: false
+      quote_only:
+        description: Quote OHLCV, statistics and listed outright definitions without writing
+        type: boolean
+        default: false
       open_interest_only:
         description: Only backfill open interest for existing daily bars
         type: boolean
@@ -42,6 +46,7 @@ jobs:
         env:
           DATABENTO_API_KEY: ${{ secrets.DATABENTO_API_KEY || secrets.DATABENTO || secrets.DATAMENTO || secrets.DATAMENTO_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          QUOTE_ONLY: ${{ inputs.quote_only }}
           ROOTS: ${{ inputs.roots }}
           START_DATE: ${{ inputs.start_date }}
           END_DATE: ${{ inputs.end_date }}
@@ -50,6 +55,10 @@ jobs:
           set -euo pipefail
           [[ "$ROOTS" =~ ^(ZS|ZL|ZM|ZC|ZW)([[:blank:]]+(ZS|ZL|ZM|ZC|ZW))*$ ]] || exit 2
           read -r -a roots <<< "$ROOTS"
+          if [[ "$QUOTE_ONLY" == 'true' ]]; then
+            python scripts/cbot_listing_quote.py
+            exit
+          fi
           args=(--roots "${roots[@]}" --start "$START_DATE" --write)
           if [[ "$OPEN_INTEREST_ONLY" == 'true' ]]; then
             args+=(--open-interest-only)
