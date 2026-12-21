@@ -179,9 +179,9 @@ def fetch_open_interest(client, parents, roots, start, end, publication_end, pub
     return [(*key, qty) for key, qty in sorted(rows.items(), key=lambda item: (item[0][1], item[0][0]))], query_end.floor("us").to_pydatetime()
 
 
-def store_rows(url, rows, open_interest=None, watermarks=None):
+def store_rows(url, rows, open_interest=None, watermarks=None, listing_coverage=None):
     import psycopg2
-    from psycopg2.extras import execute_values
+    from psycopg2.extras import Json, execute_values
 
     with psycopg2.connect(url, connect_timeout=15) as connection:
         with connection.cursor() as cursor:
@@ -197,6 +197,21 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
                     RETURNING d.contract_code
                 """, open_interest, page_size=1000, fetch=True)
                 print(f"Updated open interest on {len(updated)} matching daily rows", flush=True)
+            if listing_coverage:
+                for root, dates in listing_coverage.items():
+                    cursor.execute("""
+                        SELECT trade_date, array_agg(contract_code ORDER BY contract_code)
+                        FROM public.daily_data WHERE root_code=%s AND trade_date=ANY(%s::date[])
+                            AND roll_rule IS NULL AND source='Databento' GROUP BY trade_date
+                    """, (root, list(dates)))
+                    if {day.isoformat(): codes for day, codes in cursor} != dates:
+                        raise RuntimeError(f"Stored contract keys differ from Databento for {root}")
+                    cursor.execute("""
+                        INSERT INTO public.databento_daily_watermark AS w
+                            (root_code, publication_through, listing_coverage)
+                        VALUES (%s, %s, %s) ON CONFLICT (root_code) DO UPDATE
+                        SET listing_coverage = coalesce(w.listing_coverage, '{}'::jsonb) || excluded.listing_coverage
+                    """, (root, datetime.combine(date.fromisoformat(min(dates)), time(), timezone.utc), Json(dates)))
             if watermarks:
                 execute_values(cursor, """
                     INSERT INTO public.databento_daily_watermark AS prior (root_code, publication_through)
@@ -205,9 +220,8 @@ def store_rows(url, rows, open_interest=None, watermarks=None):
                 """, watermarks)
 
 
-# Before this session four products used a continuous contract. Historical
-# expansion is an explicit backfill, never part of the recurring download.
-OUTRIGHT_START = date(2026, 11, 30)
+# First year of the listed-contract coverage requirement.
+OUTRIGHT_START = date(2026, 1, 1)
 DAY = timedelta(days=1)
 
 
@@ -234,39 +248,7 @@ def grain_sessions(start, end):
     return [day for day in days if day.weekday() < 5 and day not in closed]
 
 
-def missing_sessions(sessions, roots, coverage):
-    # A later successful run must not hide an earlier hole.
-    for day in reversed(sessions):
-        missing = [root for root in roots if (day, root) not in coverage]
-        if missing:
-            yield day, missing
-
-
-def session_rows(client, day, products, cutoff):
-    start = datetime.combine(day, time(), timezone.utc)
-    end = min(start + DAY, cutoff)
-    close = datetime.combine(day, time(13, 20), ZoneInfo("America/Chicago"))
-    if end <= close:
-        return []
-    bars = client.timeseries.get_range(
-        dataset=DATASET, symbols=[f"{root}.FUT" for root in products],
-        stype_in="parent", schema="ohlcv-1d", start=start, end=end,
-    ).to_df(price_type="fixed", map_symbols=False)
-    if bars.empty:
-        return []
-    ids = bars["instrument_id"].tolist()
-    if end < start + DAY:
-        mappings = resolve_intraday_definitions(client, ids, start, end)
-    else:
-        mappings = resolve_symbols(client, ids, day, day + DAY)
-    rows = build_rows(bars, mappings, products)
-    if any(row[1] != day for row in rows):
-        raise ValueError(f"Unexpected bar date for {day}")
-    return rows
-
-
 def update_latest(client, url, roots, write):
-    import pandas as pd
     import psycopg2
 
     now = datetime.now(timezone.utc)
@@ -290,33 +272,8 @@ def update_latest(client, url, roots, write):
             """, (list(roots),))
             saved = dict(cursor.fetchall())
 
-    gaps = list(missing_sessions(sessions, roots, coverage))
-    print(f"Latest session {target}, missing product-days: {sum(len(g) for _, g in gaps)}", flush=True)
-    failures = []
-    recovered = set()
-    if gaps:
-        available = client.metadata.get_dataset_range(DATASET)
-        cutoff = available.get("schema", {}).get("ohlcv-1d", {}).get("end", available["end"])
-        cutoff = min(now, pd.to_datetime(cutoff, utc=True).floor("s").to_pydatetime())
-    for day, products in gaps:
-        try:
-            rows = session_rows(client, day, products, cutoff)
-            if write and rows:
-                store_rows(url, rows)
-            counts = Counter(row[2] for row in rows)
-            print(f"{day} contract counts: {dict(counts)}", flush=True)
-            for root in products:
-                if counts[root]:
-                    coverage[day, root] = 0
-                    recovered.add((day, root))
-                else:
-                    print(f"::warning::{day} {root} pending, retry on next run", flush=True)
-                    if day < target:
-                        failures.append(f"{day} {root} missing")
-        except Exception as exc:
-            print(f"::error::{day} bar sync failed: {type(exc).__name__}", flush=True)
-            failures.append(str(day))
-
+    from cbot_listings import reconcile
+    reconcile(client, url, roots, sessions, write)
     # Statistics are published after trading. Commit bars independently. For
     # rescued days behind the cursor, replay only their publication windows.
     replay = defaultdict(list)
@@ -330,7 +287,7 @@ def update_latest(client, url, roots, write):
                 continue
             # Replay a delayed bar immediately. Recheck old empty sessions
             # once per week, not on every redundant scheduled run.
-            if (day, root) in recovered or (weekly_check and target - day <= 28 * DAY):
+            if weekly_check and target - day <= 28 * DAY:
                 replay[day].append(root)
 
     for day, products in replay.items():
@@ -351,8 +308,6 @@ def update_latest(client, url, roots, write):
         )
         if write and through:
             store_rows(url, [], values, [(root, through) for root in products])
-    if failures:
-        raise RuntimeError(f"Unresolved sessions (will retry): {failures}")
 
 
 def main():
@@ -402,6 +357,12 @@ def main():
     end_exclusive = end + timedelta(days=1)
     parents = [f"{root}.FUT" for root in dict.fromkeys(args.roots)]
     open_interest = None
+    if args.with_open_interest:
+        from cbot_listings import reconcile
+        if not url:
+            parser.error("DATABASE_URL is required for listing reconciliation")
+        reconcile(client, url, tuple(dict.fromkeys(args.roots)), grain_sessions(start, end), args.write, statistics=True)
+        return
     if args.open_interest_only or args.with_open_interest:
         publication_end = min(today, end + timedelta(days=5))
         open_interest, _ = fetch_open_interest(client, parents, args.roots, start, end, publication_end)
